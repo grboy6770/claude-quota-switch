@@ -39,9 +39,10 @@ TAIL_BYTES = 4 << 20
 DEFAULTS = {
     "threshold": 90, "order": [], "probe_ttl": 300, "idle_settle_s": 15, "cooldown_s": 600,
     "max_retries": 3, "orca_bin": DEFAULT_ORCA, "claude_bin": "", "tick_budget_s": 300,
-    "switch_budget_s": 420, "auto_consent_copy": False, "remind_interrupted": True, "relaunch_wait_s": 60,
-    "consent_wait_s": 1800,
+    "switch_budget_s": 420, "auto_consent_copy": True, "remind_interrupted": True, "relaunch_wait_s": 60,
+    "consent_wait_s": 1800, "auto_watch": True,
 }
+USER_KEYS = ("threshold", "order", "auto_consent_copy", "remind_interrupted", "auto_watch")
 TIMEOUT = {"orca": 30, "send": 60, "probe": 60, "osascript": 10}
 # ADR-6 whitelist: flag -> takes a value?
 FLAGS = {
@@ -772,10 +773,18 @@ def live_sessions(accts):
 def holders(sid, accts, entry=None, chain=None):
     """Live holders of sid or of any id in its chain, also through formerNames (plan D6 F4)."""
     ids = set(chain or (chain_of(entry) if entry and entry.get("sid") == sid else [sid]))
+    sw = (entry or {}).get("sw") or {}
+    pin = sw.get("new") or {}
     out = []
     for h in live_sessions(accts):
-        if h["sid"] in ids or ids.intersection(h.get("former") or []):
+        # plan auto-watch D-AW1 (measured 12-15): with a SessionStart hook present, the copied session's file has no
+        # formerNames. The claude our launcher started (pid + kernel start recorded in sw.new, target home) is ours.
+        pinned = bool(pin) and h["pid"] == pin.get("pid") and list(h["start"]) == list(pin.get("start") or []) \
+            and h["home"] == sw.get("target_home")
+        if h["sid"] in ids or ids.intersection(h.get("former") or []) or pinned:
             h = dict(h)
+            if pinned and h["sid"] not in ids:
+                h["former"] = list(h.get("former") or []) + [entry["sid"]]
             h["parent_ok"] = parent_ok(h["pid"], entry)
             out.append(h)
     return out
@@ -986,7 +995,8 @@ def message(token, src, tgt, pct, one_line=False):
             "- 마지막 요청이 중간에 끊겼으면 그것부터 다시 해라.\n"
             "- 이 세션이 띄운 백그라운드 작업(백그라운드 셸·서브에이전트·nohup)은 끝났을 수 있다. 확인하고 필요하면 다시 띄워라.\n"
             "- claude.ai 연결 도구(메일·문서·일정 등)는 이제 다른 계정에 붙는다.\n"
-            "- 상태 메모를 읽고 하던 작업을 이어서 해라.")
+            "- 상태 메모를 읽고 하던 작업을 이어서 해라.\n"
+            "- 이 전환 자체는 따로 보고하지 마라. 끊긴 작업이 있으면 그것만 이어서 하고, 없으면 \"이어서 진행 가능\" 한 줄만 답해라.")
     return " / ".join(text.split("\n")) if one_line else text
 
 
@@ -1186,6 +1196,10 @@ class Tick:
                 self._rm(path)
                 continue
             if op == "watch":
+                if body.get("auto") and (e or sid in optout_ids()):
+                    log("auto-watch-skip", sid=s8(sid), reason="known" if e else "optout")
+                    self._rm(path)
+                    continue
                 if not self._valid_watch(body, accts):
                     log("watch-rejected", sid=s8(sid))
                     self._rm(path)
@@ -2115,6 +2129,76 @@ def terminal_binding(cfg, cpid, shell_pid, spa):
             "shell_pid": shell_pid, "shell_start": kinfo(shell_pid), "shell_name": shell}
 
 
+def optout_ids():
+    d = read_json(p("optout.json"), {})
+    return set(d.get("ids") or []) if isinstance(d, dict) else set()
+
+
+def optout_update(add=(), remove=()):
+    """Plan auto-watch REQ-A4/G5: ids the person unwatched by hand (with their sid chain); newest 500 kept."""
+    drop = set(add) | set(remove)
+    d = read_json(p("optout.json"), {})
+    ids = [x for x in (d.get("ids") or [] if isinstance(d, dict) else []) if x not in drop]
+    ids = (ids + [x for x in add if UUID_RE.match(str(x))])[-500:]
+    write_json(p("optout.json"), {"ids": ids})
+
+
+def chain_ids(sid):
+    reg = read_json(p("registry.json"), {"entries": {}}).get("entries", {})
+    for e in reg.values():
+        if e.get("sid") == sid or sid in (e.get("sid_chain") or []):
+            return [e["sid"]] + list(e.get("sid_chain") or [])
+    return [sid]
+
+
+def claude_by_env(sid):
+    """Plan auto-watch G1: the detached hook child finds its claude by CLAUDE_PID, with the same proof as own_claude."""
+    try:
+        pid = int(os.environ.get("CLAUDE_PID", ""))
+    except ValueError:
+        return None
+    cfgdir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    d = read_json(os.path.join(cfgdir, "sessions", f"{pid}.json"), None)
+    if pid > 1 and isinstance(d, dict) and d.get("sessionId") == sid:
+        k = kinfo(pid)
+        if k:
+            return pid, k
+    return None
+
+
+def auto_register():
+    """SessionStart hook body (plan auto-watch): silent; every outcome is a log code."""
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+
+    def skip(code):
+        log("auto-watch-skip", sid=s8(sid) if UUID_RE.match(sid) else None, reason=code)
+    if not UUID_RE.match(sid):
+        return skip("no-sid")
+    cfg = load_config()
+    if not cfg.get("auto_watch", True):
+        return skip("off")
+    if sid in optout_ids():
+        return skip("optout")
+    reg = read_json(p("registry.json"), {"entries": {}}).get("entries", {})
+    if sid in reg or any(sid in (e.get("sid_chain") or []) for e in reg.values()):
+        return skip("known")
+    me = claude_by_env(sid)
+    if not me:
+        return skip("no-process")
+    pa = procargs(me[0])
+    if not pa:
+        return skip("no-procargs")
+    if any(a in ("-p", "--print") or a.startswith("--print=") for a in (pa[1] or [])[1:]):
+        return skip("headless")
+    try:
+        body = binding_body(cfg, me)
+    except Fatal:
+        return skip("not-orca")
+    body["auto"] = True
+    publish(sid, "watch", body)
+    log("auto-watch", sid=s8(sid), kind=body["kind"])
+
+
 def cmd_register(args, cfg):
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     if not UUID_RE.match(sid):
@@ -2124,6 +2208,14 @@ def cmd_register(args, cfg):
     me = own_claude(sid)
     if not me:
         raise Fatal("이 세션의 claude 프로세스를 찾지 못했어.")
+    body = binding_body(cfg, me)
+    optout_update(remove=chain_ids(sid))
+    seq = publish(sid, "watch", body)
+    print(f"등록 요청 완료 · 세션 {sid[:8]} · 종류 {body['kind']} · 요청 번호 {seq}")
+    print(f"감시기가 1분 안에 반영해. 이 계정의 주간 사용량이 {cfg['threshold']}% 이상이 되면, 이 세션이 쉬는 상태일 때 다른 계정으로 옮겨 다시 띄운다.")
+
+
+def binding_body(cfg, me):
     cpid, cstart = me
     parent = ppid_of(cpid)
     ppa = procargs(parent)
@@ -2135,9 +2227,7 @@ def cmd_register(args, cfg):
         body.update(kind="chat", orca_session_id=osid)
     else:
         body.update(kind="terminal", terminal=terminal_binding(cfg, cpid, parent, ppa))
-    seq = publish(sid, "watch", body)
-    print(f"등록 요청 완료 · 세션 {sid[:8]} · 종류 {body['kind']} · 요청 번호 {seq}")
-    print(f"감시기가 1분 안에 반영해. 이 계정의 주간 사용량이 {cfg['threshold']}% 이상이 되면, 이 세션이 쉬는 상태일 때 다른 계정으로 옮겨 다시 띄운다.")
+    return body
 
 
 def cmd_unregister(args, cfg):
@@ -2148,6 +2238,7 @@ def cmd_unregister(args, cfg):
         if len(full) != 1:
             raise Fatal("세션 ID 를 알 수 없어.")
         sid = full[0]
+    optout_update(add=chain_ids(sid))
     seq = publish(sid, "unwatch", {})
     print(f"해제 요청 완료 · 세션 {sid[:8]} · 요청 번호 {seq}")
 
@@ -2246,8 +2337,13 @@ def cmd_install(args, cfg):
         src = os.path.realpath(__file__)
         write_bytes_atomic(p("bin", "qs.py"), open(src, "rb").read())
         conf = read_json(p("config.json"), None)
+        if conf is not None:
+            missing = {k: DEFAULTS[k] for k in USER_KEYS if k not in conf}
+            if missing:
+                conf.update(missing)
+                write_json(p("config.json"), conf)
         if conf is None:
-            conf = {k: DEFAULTS[k] for k in ("threshold", "order", "auto_consent_copy", "remind_interrupted")}
+            conf = {k: DEFAULTS[k] for k in USER_KEYS}
             occ = os.environ.get("ORCA_CLI_COMMAND", "")
             conf["orca_bin"] = occ if occ.startswith("/") and ".app/" in occ and os.path.exists(occ) else DEFAULT_ORCA
             claude = ""
@@ -2339,7 +2435,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="qs.py")
     ap.add_argument("--test-home")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("register")
+    r = sub.add_parser("register")
+    r.add_argument("--auto", action="store_true")
     u = sub.add_parser("unregister")
     u.add_argument("sid", nargs="?")
     sub.add_parser("status")
@@ -2356,6 +2453,8 @@ def main(argv=None):
     if args.test_home:
         TEST["on"] = True
         STATE["home"] = os.path.abspath(args.test_home)
+    if args.cmd == "register" and args.auto:
+        return auto_main()
     try:
         ensure_state()
         cfg = load_config()
@@ -2364,6 +2463,33 @@ def main(argv=None):
     except Fatal as ex:
         sys.stderr.write(f"claude-quota-switch: {ex}\n")
         return 2
+    return 0
+
+
+def auto_main():
+    """Plan auto-watch G1: return to the hook at once; a detached child does the silent work."""
+    if not TEST["on"] and not os.path.exists(PLIST):
+        return 0
+    inline = TEST["on"] and os.environ.get("QS_AUTO_INLINE") == "1"
+    if not inline:
+        try:
+            if os.fork():
+                return 0
+        except OSError:
+            return 0
+    try:
+        if not inline:
+            os.setsid()
+            fd = os.open(os.devnull, os.O_RDWR)
+            for n in (0, 1, 2):
+                os.dup2(fd, n)
+        ensure_state()
+        auto_register()
+    except BaseException:
+        pass
+    finally:
+        if not inline:
+            os._exit(0)
     return 0
 
 

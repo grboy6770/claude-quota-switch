@@ -13,6 +13,9 @@ import subprocess
 import sys
 import tempfile
 import time as _time
+import types
+import uuid
+from contextlib import redirect_stderr, redirect_stdout
 import unittest
 from unittest import mock
 
@@ -63,6 +66,7 @@ class World:
         self.probe_fail = set()    # accounts whose probe returns None
         self.probe_calls = []      # accounts probed (billing check)
         self.probe_cost = 0        # fake seconds one probe takes
+        self.drop_former = False   # measured 12-15: with a SessionStart hook the copied session has no formerNames
         self.clock = None
         self.procs = {}            # pid -> dict(start, account, status, status_at, parent_ok, sid, former, ep, tab)
         self.owner = {SID: SRC, OTHER_SID: SRC}   # account a session id belongs to
@@ -127,7 +131,8 @@ class World:
         """The person picks Copy and Continue themselves."""
         pr = self.procs[pid]
         self.dialogs.pop(pid, None)
-        pr["former"] = pr["former"] + [pr["sid"]]
+        if not self.drop_former:
+            pr["former"] = pr["former"] + [pr["sid"]]
         pr["sid"] = new_sid
         self.owner[new_sid] = pr["account"]
         self.set_status(pid, "idle")
@@ -716,7 +721,7 @@ class TestTerminal(Base):
         self.assertIn("rekey", self.log_events())
 
     def test_consent_off_notifies_then_person_answers(self):
-        self.register()
+        self.register(auto_consent_copy=False)
         ents = self.tick()
         self.assertEqual(ents[SID]["state"], "switching")
         self.assertEqual(ents[SID]["sw"]["phase"], "consenting")
@@ -730,7 +735,7 @@ class TestTerminal(Base):
         self.assertEqual(len(self.typed()), 1)
 
     def test_consent_off_deadline_fails(self):
-        self.register()
+        self.register(auto_consent_copy=False)
         self.tick()
         self.clock.now += 2000
         ents = self.tick()
@@ -1004,7 +1009,7 @@ class TestAftercare(Base):
         self.assertNotIn("needs-consent", self.log_text())
 
     def test_consent_off_aggregated_notify_no_keys(self):
-        self.register()
+        self.register(auto_consent_copy=False)
         self.tick()
         self.assertEqual(self.raws(), [])
         self.assertEqual(len([n for n in self.w.notes if "다른 터미널 1개" in n]), 1)
@@ -1558,3 +1563,259 @@ class TestRunStdin(unittest.TestCase):
             os.close(r)
         self.assertEqual(rc, 0)
         self.assertEqual(out, "")
+
+
+# ------------------------------------------------------------------ auto-watch (plan auto-watch)
+CPID = 999500
+
+
+class TestAutoWatch(Base):
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.join(self.tmp, "chome")
+        os.makedirs(os.path.join(self.home, "sessions"))
+        qs.write_json(os.path.join(self.home, "sessions", f"{CPID}.json"), {"sessionId": SID})
+        self.env = {"CLAUDE_CODE_SESSION_ID": SID, "CLAUDE_PID": str(CPID), "CLAUDE_CONFIG_DIR": self.home,
+                    "ORCA_AGENT_SESSION_ID": "orca-chat-0001"}
+        self.argv = ["/u/.local/bin/claude", "--model", "opus"]
+        self.parent = "/Applications/Orca.app/Contents/MacOS/orca-provider-exec"
+        self.binding = None   # None: real terminal_binding path is replaced by Fatal unless set
+
+        def procargs(pid):
+            if pid == CPID:
+                return (self.argv[0], self.argv, {})
+            if pid == SHELL_PID:
+                return (self.parent, [self.parent], {})
+            return None
+
+        def binding(cfg, cpid, parent, ppa):
+            if self.binding is None:
+                raise qs.Fatal("not an Orca terminal")
+            return self.binding
+        for name, val in (("procargs", procargs), ("kinfo", lambda pid: [7, 7] if pid == CPID else None),
+                          ("terminal_binding", binding)):
+            pt = mock.patch.object(qs, name, val)
+            pt.start()
+            self.patches.append(pt)
+
+    def auto(self, **env):
+        e = dict(self.env, **env)
+        with mock.patch.dict(os.environ, {k: v for k, v in e.items() if v is not None}, clear=False):
+            for k in [k for k, v in e.items() if v is None]:
+                os.environ.pop(k, None)
+            qs.auto_register()
+
+    def inbox(self):
+        return [x for x in os.listdir(qs.p("inbox")) if not x.startswith(".")]
+
+    def skips(self):
+        with open(qs.p("log.ndjson")) as fh:
+            return [json.loads(x).get("reason") for x in fh if '"auto-watch-skip"' in x]
+
+    def test_chat_session_is_registered(self):
+        self.auto()
+        files = self.inbox()
+        self.assertEqual(len(files), 1)
+        body = qs.read_json(os.path.join(qs.p("inbox"), files[0]), {})
+        self.assertEqual((body["kind"], body["auto"], body["orca_session_id"]), ("chat", True, "orca-chat-0001"))
+        self.assertIn("auto-watch", self.log_events())
+
+    def test_terminal_session_is_registered(self):
+        self.parent = "/bin/zsh"
+        self.binding = {"handle": "term_0000-1111-2222", "ptyId": "p", "incarnationId": "i", "tabId": "t",
+                        "shell_pid": SHELL_PID, "shell_start": [1, 1], "shell_name": "zsh"}
+        self.auto()
+        body = qs.read_json(os.path.join(qs.p("inbox"), self.inbox()[0]), {})
+        self.assertEqual(body["kind"], "terminal")
+
+    def test_skips_are_silent_and_publish_nothing(self):
+        cases = [
+            ("off", lambda: qs.write_json(qs.p("config.json"), {"auto_watch": False}), {}),
+            ("optout", lambda: qs.optout_update(add=[SID]), {}),
+            ("headless", lambda: setattr(self, "argv", self.argv + ["-p", "hi"]), {}),
+            ("headless", lambda: setattr(self, "argv", self.argv + ["--print"]), {}),
+            ("headless", lambda: setattr(self, "argv", self.argv + ["--print=hi"]), {}),
+            ("no-process", lambda: qs.write_json(os.path.join(self.home, "sessions", f"{CPID}.json"),
+                                                 {"sessionId": "99999999-0000-4000-8000-000000000000"}), {}),  # live pid, other session
+            ("not-orca", lambda: setattr(self, "parent", "/bin/zsh"), {}),          # nested claude under a tool shell
+            ("no-process", lambda: None, {"CLAUDE_PID": "123"}),                   # CLAUDE_PID not the session's claude
+            ("no-process", lambda: None, {"CLAUDE_PID": None}),
+            ("no-procargs", lambda: setattr(self, "argv", None), {}),
+            ("no-sid", lambda: None, {"CLAUDE_CODE_SESSION_ID": "x"}),
+        ]
+        for code, prep, env in cases:
+            with self.subTest(code=code, env=env):
+                qs.write_json(qs.p("config.json"), {})
+                qs.write_json(qs.p("optout.json"), {"ids": []})
+                qs.write_json(os.path.join(self.home, "sessions", f"{CPID}.json"), {"sessionId": SID})
+                self.argv, self.parent = ["/u/.local/bin/claude"], "/Applications/Orca.app/Contents/MacOS/orca-provider-exec"
+                prep()
+                if self.argv is None:
+                    with mock.patch.object(qs, "procargs", lambda pid: None):
+                        self.auto(**env)
+                else:
+                    self.auto(**env)
+                self.assertEqual(self.inbox(), [])
+                self.assertEqual(self.skips()[-1], code)
+
+    def test_known_session_is_never_replaced(self):
+        for state in ("watching", "switching"):
+            with self.subTest(state=state):
+                self.register()
+                reg = self.reg()
+                reg["entries"][SID].update(state=state, billing={"x": 1}, last_switch=5)
+                qs.write_json(qs.p("registry.json"), reg)
+                before = json.dumps(self.reg(), sort_keys=True)
+                self.auto()
+                self.assertEqual(self.inbox(), [])
+                self.assertEqual(self.skips()[-1], "known")
+                self.assertEqual(json.dumps(self.reg(), sort_keys=True), before)
+
+    def test_known_by_sid_chain(self):
+        self.register()
+        reg = self.reg()
+        reg["entries"][SID]["sid_chain"] = [OTHER_SID]
+        qs.write_json(qs.p("registry.json"), reg)
+        self.auto(CLAUDE_CODE_SESSION_ID=OTHER_SID)
+        self.assertEqual(self.skips()[-1], "known")
+
+    def test_merge_race_auto_request_never_replaces(self):
+        """Hook pre-check passes on an empty registry; an entry appears before the watcher merges."""
+        qs.write_json(qs.p("registry.json"), {"entries": {}})
+        self.auto()
+        self.assertEqual(len(self.inbox()), 1)
+        self.register()
+        reg = self.reg()
+        reg["entries"][SID].update(state="watching", billing={"keep": 1}, last_switch=9, watch_seq=0, last_seq=0)
+        qs.write_json(qs.p("registry.json"), reg)
+        before = json.dumps(reg["entries"][SID], sort_keys=True)
+        t = qs.Tick(qs.load_config())
+        t.accts = t.orca.accounts()
+        t.merge()
+        self.assertEqual(json.dumps(self.reg()["entries"][SID], sort_keys=True), before)
+        self.assertEqual(self.inbox(), [])
+        self.assertEqual(self.skips()[-1], "known")
+
+    def test_optout_by_chain_and_manual_watch_clears(self):
+        self.register()
+        reg = self.reg()
+        reg["entries"][SID]["sid_chain"] = [OTHER_SID]
+        qs.write_json(qs.p("registry.json"), reg)
+        with redirect_stdout(io.StringIO()):
+            qs.cmd_unregister(types.SimpleNamespace(sid=SID), qs.load_config())
+        self.assertEqual(qs.optout_ids(), {SID, OTHER_SID})
+        with mock.patch.object(qs, "own_claude", lambda sid: (CPID, [7, 7])), \
+                mock.patch.dict(os.environ, self.env), redirect_stdout(io.StringIO()):
+            qs.cmd_register(types.SimpleNamespace(), qs.load_config())
+        self.assertNotIn(SID, qs.optout_ids())
+
+    def test_optout_keeps_newest_500(self):
+        ids = [str(uuid.UUID(int=i)) for i in range(520)]
+        qs.optout_update(add=ids)
+        got = qs.read_json(qs.p("optout.json"), {})["ids"]
+        self.assertEqual(len(got), 500)
+        self.assertEqual(got[-1], ids[-1])
+        self.assertEqual(stat.S_IMODE(os.stat(qs.p("optout.json")).st_mode), 0o600)
+
+    def test_auto_main_is_silent_even_on_errors(self):
+        for boom in (None, RuntimeError("x"), SystemExit(3)):
+            with self.subTest(boom=boom):
+                out, err = io.StringIO(), io.StringIO()
+                f = (lambda: (_ for _ in ()).throw(boom)) if boom else qs.auto_register
+                with mock.patch.object(qs, "auto_register", f), mock.patch.dict(os.environ, dict(self.env, QS_AUTO_INLINE="1")), \
+                        redirect_stdout(out), redirect_stderr(err):
+                    rc = qs.auto_main()
+                self.assertEqual((rc, out.getvalue(), err.getvalue()), (0, "", ""))
+
+    def test_auto_main_without_watcher_is_silent_and_creates_nothing(self):
+        """Production path (TEST off): watcher plist absent -> exit 0, no output, no fork, no state files."""
+        tmp = tempfile.mkdtemp()
+        try:
+            state = os.path.join(tmp, "state")
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(qs.TEST, {"on": False}), mock.patch.dict(qs.STATE, {"home": state}), \
+                    mock.patch.object(qs, "PLIST", os.path.join(tmp, "absent.plist")), \
+                    mock.patch.object(os, "fork", side_effect=AssertionError("forked")), \
+                    redirect_stdout(out), redirect_stderr(err):
+                rc = qs.auto_main()
+            self.assertEqual((rc, out.getvalue(), err.getvalue()), (0, "", ""))
+            self.assertEqual(os.listdir(tmp), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_message_tells_resumed_claude_not_to_report(self):
+        m = qs.message("tok", SRC, TGT, 95)
+        self.assertIn("이 전환 자체는 따로 보고하지 마라", m)
+        self.assertIn("한 줄만", qs.message("tok", SRC, TGT, 95, one_line=True))
+
+
+class TestAutoWatchFiles(unittest.TestCase):
+    def test_hooks_json(self):
+        with open(os.path.join(ROOT, "plugins/quota-switch/hooks/hooks.json")) as fh:
+            h = json.load(fh)
+        c = h["hooks"]["SessionStart"][0]["hooks"][0]
+        self.assertEqual(c["timeout"], 15)
+        self.assertIn('"${CLAUDE_PLUGIN_ROOT}/bin/qs.py" register --auto', c["command"])
+        self.assertTrue(c["command"].endswith("</dev/null >/dev/null 2>&1; exit 0"))
+
+    def test_defaults_and_install_keeps_person_values(self):
+        self.assertTrue(qs.DEFAULTS["auto_consent_copy"])
+        self.assertTrue(qs.DEFAULTS["auto_watch"])
+        tmp = tempfile.mkdtemp()
+        try:
+            os.makedirs(tmp + "/s", mode=0o700)
+            with open(tmp + "/s/config.json", "w") as fh:
+                json.dump({"threshold": 80, "auto_consent_copy": False}, fh)
+            os.chmod(tmp + "/s/config.json", 0o600)
+            r = subprocess.run(["/usr/bin/python3", "-I", QS, "--test-home", tmp + "/s", "install"], capture_output=True,
+                               text=True, env={"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin"}, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(tmp + "/s/config.json") as fh:
+                cfg = json.load(fh)
+            self.assertEqual((cfg["threshold"], cfg["auto_consent_copy"], cfg["auto_watch"]), (80, False, True))
+            r = subprocess.run(["/usr/bin/python3", "-I", QS, "--test-home", tmp + "/n", "install"], capture_output=True,
+                               text=True, env={"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin"}, timeout=60)
+            with open(tmp + "/n/config.json") as fh:
+                self.assertTrue(json.load(fh)["auto_consent_copy"])
+        finally:
+            shutil.rmtree(tmp)
+
+
+class TestHookDropsFormerNames(Base):
+    kind = "terminal"
+
+    def test_switch_completes_without_formernames(self):
+        self.w.drop_former = True
+        self.register(auto_consent_copy=True)
+        ents = {}
+        for _ in range(8):
+            ents = self.tick()
+            if NEW_SID in ents:
+                break
+            self.clock.now += 30
+        self.assertIn(NEW_SID, ents, self.log_events())
+        self.assertEqual(ents[NEW_SID]["state"], "watching", self.log_events())
+        self.assertIn("rekey", self.log_events())
+        self.assertNotIn("failed", self.log_events())
+
+    def test_unpinned_process_with_new_sid_is_not_adopted(self):
+        """Only the claude recorded in sw.new is adopted; another process with an unknown sid never is."""
+        self.register(auto_consent_copy=True)
+        e = self.reg()["entries"][SID]
+        e["sw"] = {"new": {"pid": 1, "start": [0, 0]}, "target_home": self.w.homes[TGT]}
+        self.w.spawn(999777, TGT, sid=OTHER_NEW)
+        hs = qs.holders(SID, self.w.make_orca()(None).accounts(), e)
+        self.assertNotIn(999777, [h["pid"] for h in hs])
+
+    def test_pin_needs_target_home_and_kernel_start(self):
+        self.register(auto_consent_copy=True)
+        e = self.reg()["entries"][SID]
+        self.w.spawn(999778, TGT, sid=OTHER_NEW)
+        accts = self.w.make_orca()(None).accounts()
+        for sw in ({"new": {"pid": 999778, "start": [999778, 7]}, "target_home": self.w.homes[THIRD]},   # wrong home
+                   {"new": {"pid": 999778, "start": [1, 1]}, "target_home": self.w.homes[TGT]}):         # wrong start
+            with self.subTest(sw=sw):
+                e["sw"] = sw
+                self.assertNotIn(999778, [h["pid"] for h in qs.holders(SID, accts, e)])
+        e["sw"] = {"new": {"pid": 999778, "start": [999778, 7]}, "target_home": self.w.homes[TGT]}
+        self.assertIn(999778, [h["pid"] for h in qs.holders(SID, accts, e)])   # control: exact pin is adopted
