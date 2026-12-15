@@ -26,7 +26,9 @@ import sys
 import time
 import uuid
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+PLUGIN_ID = "quota-switch@claude-quota-switch"
+MARKET = "claude-quota-switch"
 LABEL = "com.claude-quota-switch.watcher"
 DEFAULT_HOME = os.path.expanduser("~/Library/Application Support/claude-quota-switch")
 PLIST = os.path.expanduser(f"~/Library/LaunchAgents/{LABEL}.plist")
@@ -43,7 +45,7 @@ DEFAULTS = {
     "consent_wait_s": 1800, "auto_watch": True,
 }
 USER_KEYS = ("threshold", "order", "auto_consent_copy", "remind_interrupted", "auto_watch")
-TIMEOUT = {"orca": 30, "send": 60, "probe": 60, "osascript": 10}
+TIMEOUT = {"orca": 30, "send": 60, "probe": 60, "osascript": 10, "plugin": 180}
 # ADR-6 whitelist: flag -> takes a value?
 FLAGS = {
     "--model": True, "--effort": True, "--permission-mode": True, "--dangerously-skip-permissions": False,
@@ -1270,6 +1272,7 @@ class Tick:
                 self.evaluate(e)
         self.aftercare()
         self.billing_checks()
+        self.account_notice()
         sweep_launchers({(x.get("sw") or {}).get("launcher") for x in ents.values() if x.get("state") == "switching"})
         write_json(p("usage-cache.json"), self.cache)
 
@@ -1644,6 +1647,27 @@ class Tick:
         if age < self.cfg["relaunch_wait_s"]:
             return "wait"
         return self.fail(e, "no-relaunch")
+
+    def account_notice(self):
+        """Plan account-sync REQ-S5: one notice per account that appears later without the plugin. Reads only."""
+        if self.accts is None or not self.cfg.get("auto_watch", True):
+            return
+        ids = [a["id"] for a in self.accts["accounts"]]
+        d = read_json(p("accounts.json"), None)
+        if not isinstance(d, dict) or not isinstance(d.get("seen"), list):
+            write_json(p("accounts.json"), {"seen": ids})
+            return
+        seen, new = set(d["seen"]), False
+        for a in self.accts["accounts"]:
+            if a["id"] in seen:
+                continue
+            seen.add(a["id"])
+            new = True
+            if not has_plugin(a["home"]):
+                notify(f"계정 {s8(a['id'])} 이 새로 보여. 이 계정에는 플러그인이 없어서 새 세션이 자동 등록되지 않아. "
+                       "/quota-switch:install 을 다시 실행해.")
+        if new:
+            write_json(p("accounts.json"), {"seen": sorted(seen)})
 
     # ---- chat rows (design §3a, D5)
     def step_chat(self, e, cls, h, ph, age, fresh, accts):
@@ -2323,6 +2347,147 @@ def inside(path, root):
     return path == root or path.startswith(root + os.sep)
 
 
+# ---------------------------------------------------------------- plugin in every account (plan account-sync)
+def current_cfgdir():
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+
+
+def _source_id(src):
+    if not isinstance(src, dict):
+        return None
+    kind = src.get("source")
+    val = {"github": src.get("repo"), "git": src.get("url"), "directory": src.get("path")}.get(kind)
+    if not isinstance(val, str) or not val:
+        return None
+    return (kind, os.path.realpath(val) if kind == "directory" else val)
+
+
+def plugin_source(cfgdir):
+    """-> (kind, value) recorded for MARKET in plugins/known_marketplaces.json (may be shared by several accounts
+    through a symlinked plugins dir, fix-plan 1), or None. Compared whole; only value goes to the CLI."""
+    d = read_json(os.path.join(cfgdir, "plugins", "known_marketplaces.json"), None)
+    return _source_id(((d or {}).get(MARKET) or {}).get("source") if isinstance(d, dict) else None)
+
+
+def _settings(home):
+    d = read_json(os.path.join(home, "settings.json"), None)
+    return d if isinstance(d, dict) else {}
+
+
+def declared(home):
+    """-> (kind, value) this account declares for MARKET in its own settings.json, or None."""
+    m = _settings(home).get("extraKnownMarketplaces")
+    return _source_id(((m or {}).get(MARKET) or {}).get("source") if isinstance(m, dict) else None)
+
+
+def enabled(home):
+    e = _settings(home).get("enabledPlugins")
+    return isinstance(e, dict) and e.get(PLUGIN_ID) is True
+
+
+def installed(home):
+    d = read_json(os.path.join(home, "plugins", "installed_plugins.json"), None)
+    rows = ((d or {}).get("plugins") or {}).get(PLUGIN_ID) if isinstance(d, dict) else None
+    return isinstance(rows, list) and any(isinstance(r, dict) and r.get("scope") == "user" for r in rows)
+
+
+def has_plugin(home):
+    """Installed (record may be shared) and enabled in this account's own settings (fix-plan 1)."""
+    return installed(home) and enabled(home)
+
+
+def cli_env(home):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ORCA_"))}
+    env["CLAUDE_CONFIG_DIR"] = home
+    return env
+
+
+def plugin_cli(cfg, home, args):
+    rc, _, _ = run([cfg["claude_bin"], "plugin"] + list(args), TIMEOUT["plugin"], env=cli_env(home))
+    return rc == 0
+
+
+def sync_one(cfg, home, src):
+    """-> (line text, log code) for installing/updating the plugin in one account (plan G1)."""
+    pre, replaced = plugin_source(home), False
+    if pre is not None and pre != src:
+        if not plugin_cli(cfg, home, ["marketplace", "remove", MARKET, "--scope", "user"]):
+            return "실패(source-replace)", "fail-source-replace", False
+        replaced = True
+    if not plugin_cli(cfg, home, ["marketplace", "add", src[1], "--scope", "user"]):
+        return "실패(marketplace)", "fail-marketplace", replaced
+    if plugin_source(home) != src:
+        return "실패(source)", "fail-source", replaced
+    if src[0] != "directory" and not plugin_cli(cfg, home, ["marketplace", "update", MARKET]):
+        return "실패(marketplace-update)", "fail-marketplace-update", replaced
+    if has_plugin(home):
+        ok = plugin_cli(cfg, home, ["update", PLUGIN_ID, "--scope", "user"])
+        res = ("최신으로 맞춤", "updated", replaced) if ok else ("실패(update)", "fail-update", replaced)
+    else:
+        ok = plugin_cli(cfg, home, ["install", PLUGIN_ID, "--scope", "user"])
+        res = ("설치함", "installed", replaced) if ok else ("실패(install)", "fail-install", replaced)
+    if ok and not has_plugin(home):
+        return "실패(not-enabled)", "fail-not-enabled", replaced
+    return res
+
+
+def remove_one(cfg, home):
+    """-> (plugin code, marketplace code) for one account; works with a shared plugins dir (fix-plan 1)."""
+    if enabled(home):
+        verb = "uninstall" if installed(home) else "disable"
+        pl = "지움" if plugin_cli(cfg, home, [verb, PLUGIN_ID, "--scope", "user"]) else "실패"
+    else:
+        pl = "없음"
+    dec = declared(home)
+    if dec is not None or plugin_source(home) is not None:
+        ok = True
+        if dec is not None and plugin_source(home) is None:
+            ok = plugin_cli(cfg, home, ["marketplace", "add", dec[1], "--scope", "user"])
+        ok = ok and plugin_cli(cfg, home, ["marketplace", "remove", MARKET, "--scope", "user"])
+        mk = "지움" if ok else "실패"
+    else:
+        mk = "없음"
+    if enabled(home):
+        pl = "실패"
+    if declared(home) is not None:
+        mk = "실패"
+    return pl, mk
+
+
+def sync_accounts(cfg, remove=False):
+    """Plan account-sync REQ-S1..S4: install/update (or remove) the plugin in every Orca Claude account.
+    Returns output lines; never raises for one account. No e-mail or source value is printed or logged."""
+    what = "지우기" if remove else "설치"
+    if TEST["on"] and os.environ.get("QS_SYNC_TEST") != "1":
+        return [f"test mode: 다른 계정 플러그인 {what} 건너뜀"]
+    accts = Orca(cfg).accounts()
+    if accts is None:
+        return [f"다른 계정 플러그인 {what}: Orca 계정 목록을 읽지 못해 건너뜀"]
+    if not cfg.get("claude_bin") or not check_claude_bin(cfg["claude_bin"], cfg.get("claude_team"), cfg.get("claude_ident")):
+        return [f"다른 계정 플러그인 {what}: 서명이 확인된 claude 실행 파일이 없어 건너뜀"]
+    src = None if remove else plugin_source(current_cfgdir())
+    if not remove and src is None:
+        return ["다른 계정 플러그인 설치: 지금 계정에 이 플러그인의 설치 출처 기록이 없어 건너뜀"]
+    lines = []
+    for a in accts["accounts"]:
+        home, acc = a["home"], s8(a["id"])
+        try:
+            if remove:
+                pl, mk = remove_one(cfg, home)
+                lines.append(f"계정 {acc}: 플러그인 {pl} · 출처 {mk}")
+                log("account-plugin", acc=acc, result="remove", plugin=pl, market=mk)
+                continue
+            text, code, replaced = sync_one(cfg, home, src)
+        except Exception as ex:  # one account never stops the others
+            text, code, replaced = "실패(error)", "fail-error", False
+            log("account-plugin-error", acc=acc, error=type(ex).__name__)
+        lines.append(f"계정 {acc}: " + ("출처 바꿈 · " if replaced else "") + text)
+        log("account-plugin", acc=acc, result=code, source_replaced=replaced)
+    if not remove:
+        write_json(p("accounts.json"), {"seen": sorted(a["id"] for a in accts["accounts"])})
+    return lines
+
+
 def cmd_install(args, cfg):
     if sys.platform != "darwin":
         raise Fatal("macOS 에서만 지원해.")
@@ -2370,6 +2535,8 @@ def cmd_install(args, cfg):
                 print("주의: 서명이 확인된 claude 실행 파일을 찾지 못했어. 활성 계정이 아닌 계정의 사용량을 알 수 없어서"
                       " 자동 전환이 일어나지 않아. 공식 설치본(~/.local/bin/claude)에서 다시 설치해.")
             write_json(p("config.json"), conf)
+    for line in sync_accounts(read_json(p("config.json"), conf)):
+        print(line)
     if TEST["on"]:
         print("test mode: plist not written")
         return
@@ -2407,6 +2574,8 @@ def cmd_install(args, cfg):
 
 
 def cmd_uninstall(args, cfg):
+    for line in sync_accounts(cfg, remove=True):
+        print(line)
     run(["/bin/launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], 15)
     try:
         os.unlink(PLIST)

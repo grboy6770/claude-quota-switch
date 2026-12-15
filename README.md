@@ -21,9 +21,12 @@ Claude Code 에서:
 /quota-switch:install
 ```
 
-`install` 은 1분마다 도는 감시기(macOS launchd 사용자 에이전트 `com.claude-quota-switch.watcher`)를 깐다.
-플러그인을 업데이트한 뒤에는 `install` 을 다시 실행해야 감시기가 새 버전으로 바뀐다.
-Orca 는 계정(프로필)마다 Claude 설정 폴더가 따로라서, 자동 등록 훅은 플러그인을 설치한 계정에서 띄운 세션에서만 돈다. 쓰는 계정마다 위 앞의 두 줄(`marketplace add` · `plugin install`)을 실행한다. 감시기 `install` 은 한 번이면 된다.
+`install` 은 1분마다 도는 감시기(macOS launchd 사용자 에이전트 `com.claude-quota-switch.watcher`)를 깔고,
+Orca 에 로그인된 **모든 Claude 계정에 이 플러그인을 같은 출처로 설치(이미 있으면 최신으로 맞춤)** 한다. 한 계정에서 한 번만 하면 된다.
+계정마다 결과가 한 줄씩 나온다(`계정 <앞 8자리>: 설치함`, `최신으로 맞춤`, `실패(…)` 중 하나 · 다른 출처를 바꿨으면 앞에 `출처 바꿈 · `).
+Orca 는 계정마다 Claude 설정 폴더가 따로라서, 플러그인이 없는 계정에서 띄운 세션은 자동 등록되지 않기 때문이다.
+나중에 Orca 에 계정을 새로 추가하면 감시기가 알림을 한 번 보낸다. 그때 `install` 을 다시 실행한다(감시기가 계정 설정을 몰래 바꾸지 않는다).
+플러그인을 업데이트할 때도 `install` 을 다시 실행하면 감시기와 모든 계정이 새 버전으로 바뀐다.
 
 ## 사용
 
@@ -32,8 +35,8 @@ Orca 는 계정(프로필)마다 Claude 설정 폴더가 따로라서, 자동 �
 | `/quota-switch:watch` | 지금 세션을 등록한다. 설치 전에 띄운 세션이나, 빼 두었던 세션을 다시 넣을 때 쓴다. |
 | `/quota-switch:unwatch [세션ID 앞 8자리]` | 등록을 뺀다. 인자가 없으면 지금 세션. 뺀 세션은 다시 시작해도 자동 등록되지 않는다(`/quota-switch:watch` 로 되돌림). |
 | `/quota-switch:status` | 감시기 상태, 계정, 등록 세션과 단계, 최근 기록, 계정별 주간 사용량을 보여 준다. |
-| `/quota-switch:install` | 감시기를 설치하거나 새 버전으로 바꾼다. |
-| `/quota-switch:uninstall [--purge]` | 감시기를 내린다. `--purge` 는 기록·설정까지 지운다. |
+| `/quota-switch:install` | 감시기를 설치하거나 새 버전으로 바꾸고, 모든 계정에 플러그인을 설치한다. |
+| `/quota-switch:uninstall [--purge]` | 모든 계정에서 플러그인을 지우고 감시기를 내린다. `--purge` 는 기록·설정까지 지운다. |
 
 등록한 세션에는 **작업 상태 메모 파일**(끝낸 것 · 다음 할 것)을 계속 최신으로 두라고 시켜 둔다.
 옮겨진 세션은 `[claude-quota-switch 자동 메시지 · 사람이 쓴 말이 아님]` 메시지를 받고 그 메모를 읽어 이어서 한다.

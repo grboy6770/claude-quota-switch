@@ -1,6 +1,6 @@
 {
   "name": "quota-switch",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Switch registered Orca Claude sessions (chat and terminal) to another signed-in account when weekly usage reaches a threshold, and resume the same conversation there.",
   "commands": "./commands",
   "keywords": [

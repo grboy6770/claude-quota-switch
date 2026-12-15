@@ -1819,3 +1819,301 @@ class TestHookDropsFormerNames(Base):
                 self.assertNotIn(999778, [h["pid"] for h in qs.holders(SID, accts, e)])
         e["sw"] = {"new": {"pid": 999778, "start": [999778, 7]}, "target_home": self.w.homes[TGT]}
         self.assertIn(999778, [h["pid"] for h in qs.holders(SID, accts, e)])   # control: exact pin is adopted
+
+
+class TestAccountSync(Base):
+    """Plan account-sync: install/update/remove the plugin in every Orca account; one-time notice for new accounts."""
+
+    def setUp(self):
+        super().setUp()
+        for h in self.w.homes.values():
+            os.makedirs(os.path.join(h, "plugins"), exist_ok=True)
+        self.cur = os.path.join(self.tmp, "current")
+        os.makedirs(os.path.join(self.cur, "plugins"))
+        self.repo = "owner-x/claude-quota-switch"
+        self.mk(self.cur, "github", self.repo)
+        self.calls, self.rc_fail = [], {}
+        self.cfg = dict(qs.DEFAULTS, claude_bin="/u/.local/bin/claude", claude_team="T")
+        pt = mock.patch.object(qs, "run", self.fake_run)
+        pt.start()
+        self.patches.append(pt)
+        env = {"QS_SYNC_TEST": "1", "CLAUDE_CONFIG_DIR": self.cur, "CLAUDE_CODE_SESSION_ID": SID, "CLAUDE_PID": "7",
+               "CLAUDECODE": "1", "CLAUDE_X": "x", "ORCA_Y": "y", "SSH_AUTH_SOCK": "/tmp/agent.sock"}
+        pt = mock.patch.dict(os.environ, env)
+        pt.start()
+        self.patches.append(pt)
+
+    KEYS = {"github": "repo", "git": "url", "directory": "path"}
+
+    @staticmethod
+    def settings(home):
+        return qs.read_json(os.path.join(home, "settings.json"), {}) or {}
+
+    def set_settings(self, home, **kv):
+        d = self.settings(home)
+        d.update(kv)
+        qs.write_json(os.path.join(home, "settings.json"), d)
+
+    def mk(self, home, kind, val, declare=True):
+        """Record the marketplace (plugins dir, maybe shared) and, by default, declare it in the account settings."""
+        src = {"source": kind, self.KEYS[kind]: val}
+        f = os.path.join(home, "plugins", "known_marketplaces.json")
+        km = qs.read_json(f, {}) or {}
+        km["claude-quota-switch"] = {"source": src}
+        qs.write_json(f, km)
+        if declare:
+            ekm = self.settings(home).get("extraKnownMarketplaces", {})
+            ekm["claude-quota-switch"] = {"source": src}
+            self.set_settings(home, extraKnownMarketplaces=ekm)
+
+    def put_plugin(self, home, on, enable=None):
+        """Install record (plugins dir, maybe shared) and this account's enabledPlugins (default: same as on)."""
+        f = os.path.join(home, "plugins", "installed_plugins.json")
+        qs.write_json(f, {"version": 2, "plugins": {qs.PLUGIN_ID: [{"scope": "user"}]} if on else {}})
+        en = dict(self.settings(home).get("enabledPlugins", {}))
+        if (on if enable is None else enable):
+            en[qs.PLUGIN_ID] = True
+        else:
+            en.pop(qs.PLUGIN_ID, None)
+        self.set_settings(home, enabledPlugins=en)
+
+    def share_plugins(self):
+        shared = os.path.join(self.tmp, "shared-plugins")
+        os.makedirs(shared, exist_ok=True)
+        for h in self.homes():
+            shutil.rmtree(os.path.join(h, "plugins"), ignore_errors=True)
+            os.symlink(shared, os.path.join(h, "plugins"))
+
+    def fake_run(self, cmd, timeout, env=None, cwd=None):
+        """Measured 12-15 CLI semantics (plan Stage 3 and Fix-plan 1), shared or own plugins dir."""
+        home = env["CLAUDE_CONFIG_DIR"]
+        verb = " ".join(cmd[2:4]) if cmd[2] == "marketplace" else cmd[2]
+        self.calls.append((home, verb, cmd, timeout, env))
+        rc = self.rc_fail.get((home, verb), 0)
+        if rc != 0:
+            return rc, "", "boom"
+        kmf = os.path.join(home, "plugins", "known_marketplaces.json")
+        km = qs.read_json(kmf, {}) or {}
+        st = self.settings(home)
+        en, ekm = dict(st.get("enabledPlugins", {})), dict(st.get("extraKnownMarketplaces", {}))
+        if verb == "marketplace add":
+            kind = qs.plugin_source(self.cur)[0] if qs.plugin_source(self.cur) else "directory"
+            self.mk(home, kind, cmd[4])
+        elif verb == "marketplace remove":
+            if "claude-quota-switch" not in km:
+                return 1, "", "not found"
+            km.pop("claude-quota-switch")
+            qs.write_json(kmf, km)
+            ekm.pop("claude-quota-switch", None)
+            en.pop(qs.PLUGIN_ID, None)
+            self.set_settings(home, enabledPlugins=en, extraKnownMarketplaces=ekm)
+        elif verb == "install":
+            if "claude-quota-switch" not in km:
+                return 1, "", "no marketplace"
+            self.put_plugin(home, True)
+        elif verb == "update":
+            if not qs.installed(home):
+                return 1, "", "not installed"
+        elif verb == "uninstall":
+            if not qs.installed(home):
+                return 1, "", "not installed in user scope"
+            self.put_plugin(home, False)
+        elif verb == "disable":
+            en[qs.PLUGIN_ID] = False
+            self.set_settings(home, enabledPlugins=en)
+        return 0, "", ""
+
+    def homes(self):
+        return list(self.w.homes.values())
+
+    def logtext(self):
+        with open(qs.p("log.ndjson")) as fh:
+            return fh.read()
+
+    def test_install_everywhere_with_clean_env(self):
+        h0 = self.homes()[0]
+        self.mk(h0, "github", self.repo)
+        self.put_plugin(h0, True)
+        lines = qs.sync_accounts(self.cfg)
+        self.assertEqual(len(lines), len(self.homes()))
+        self.assertTrue(lines[0].endswith("최신으로 맞춤"))
+        self.assertTrue(all(x.endswith("설치함") for x in lines[1:]))
+        self.assertTrue(all(qs.has_plugin(h) for h in self.homes()))
+        for home, verb, cmd, timeout, env in self.calls:
+            self.assertEqual((env["CLAUDE_CONFIG_DIR"], timeout, cmd[0]), (home, 180, "/u/.local/bin/claude"))
+            self.assertFalse([k for k in env if k.startswith(("CLAUDE_CODE", "ORCA_")) or k in ("CLAUDECODE", "CLAUDE_X", "CLAUDE_PID")])
+            self.assertEqual(env["SSH_AUTH_SOCK"], "/tmp/agent.sock")
+        add = [c for c in self.calls if c[1] == "marketplace add"][0][2]
+        self.assertEqual(add[4], self.repo)
+        out = "\n".join(lines) + self.logtext()
+        for e in EMAILS.values():
+            self.assertNotIn(e, out)
+        self.assertNotIn(self.repo, out)
+        self.assertEqual(qs.read_json(qs.p("accounts.json"), {})["seen"], sorted(self.w.homes))
+
+    def test_skips(self):
+        with mock.patch.object(qs, "Orca", lambda cfg: types.SimpleNamespace(accounts=lambda: None)):
+            self.assertIn("Orca 계정 목록", qs.sync_accounts(self.cfg)[0])
+        with mock.patch.object(qs, "check_claude_bin", lambda *a, **k: None):
+            self.assertIn("claude 실행 파일", qs.sync_accounts(self.cfg)[0])
+        os.unlink(os.path.join(self.cur, "plugins", "known_marketplaces.json"))
+        self.assertIn("출처 기록이 없어", qs.sync_accounts(self.cfg)[0])
+        self.assertEqual(self.calls, [])
+
+    def test_one_failing_account_does_not_stop_others(self):
+        h = self.homes()
+        self.rc_fail[(h[0], "install")] = 1
+        self.rc_fail[(h[1], "marketplace add")] = None   # timeout
+        lines = qs.sync_accounts(self.cfg)
+        self.assertTrue(lines[0].endswith("실패(install)"))
+        self.assertTrue(lines[1].endswith("실패(marketplace)"))
+        self.assertTrue(all(x.endswith("설치함") for x in lines[2:]))
+
+    def test_other_source_is_replaced(self):
+        h = self.homes()
+        self.mk(h[0], "github", "someone/else")
+        self.put_plugin(h[0], True)
+        lines = qs.sync_accounts(self.cfg)
+        verbs = [c[1] for c in self.calls if c[0] == h[0]]
+        self.assertEqual(verbs[:2], ["marketplace remove", "marketplace add"])
+        self.assertEqual(lines[0].split(": ", 1)[1], "출처 바꿈 · 설치함")
+        self.assertEqual(qs.plugin_source(h[0]), ("github", self.repo))
+        self.assertNotIn("someone/else", "\n".join(lines) + self.logtext())
+
+    def test_same_string_other_kind_is_replaced(self):
+        d = os.path.join(self.tmp, "mkt")
+        os.makedirs(d)
+        self.mk(self.cur, "directory", d)
+        h = self.homes()
+        self.mk(h[0], "git", os.path.realpath(d))
+        qs.sync_accounts(self.cfg)
+        self.assertEqual([c[1] for c in self.calls if c[0] == h[0]][:2], ["marketplace remove", "marketplace add"])
+        self.assertEqual(qs.plugin_source(h[0]), ("directory", os.path.realpath(d)))
+        self.assertNotIn("marketplace update", [c[1] for c in self.calls])  # directory sources load in place
+
+    def test_source_replace_failure_stops_that_account(self):
+        h = self.homes()
+        self.mk(h[0], "github", "someone/else")
+        self.rc_fail[(h[0], "marketplace remove")] = 1
+        lines = qs.sync_accounts(self.cfg)
+        self.assertTrue(lines[0].endswith("실패(source-replace)"))
+        self.assertEqual([c[1] for c in self.calls if c[0] == h[0]], ["marketplace remove"])
+
+    def test_uninstall_everywhere_truthful(self):
+        h = self.homes()
+        for x in h:
+            self.mk(x, "github", self.repo)
+            self.put_plugin(x, True)
+        self.put_plugin(h[1], False)
+        os.unlink(os.path.join(h[1], "plugins", "known_marketplaces.json"))
+        self.set_settings(h[1], extraKnownMarketplaces={})
+        self.rc_fail[(h[0], "uninstall")] = 1
+        self.rc_fail[(h[2], "marketplace remove")] = None
+        lines = qs.sync_accounts(self.cfg, remove=True)
+        self.assertTrue(lines[0].endswith("플러그인 실패 · 출처 지움"))
+        self.assertTrue(lines[1].endswith("플러그인 없음 · 출처 없음"))
+        self.assertTrue(lines[2].endswith("플러그인 지움 · 출처 실패"))
+        self.assertIn("marketplace remove", [c[1] for c in self.calls if c[0] == h[0]])
+
+    def test_shared_dir_install_enables_every_account(self):
+        self.share_plugins()
+        h = self.homes()
+        self.mk(h[0], "github", self.repo)
+        self.put_plugin(h[0], True)          # shared record now exists; h[1], h[2] not enabled
+        self.assertFalse(qs.has_plugin(h[1]))
+        lines = qs.sync_accounts(self.cfg)
+        self.assertTrue(lines[0].endswith("최신으로 맞춤"))
+        self.assertTrue(all(x.endswith("설치함") for x in lines[1:]), lines)
+        self.assertTrue(all(qs.has_plugin(x) and qs.declared(x) == ("github", self.repo) for x in h))
+        self.assertEqual([c[1] for c in self.calls if c[0] == h[1]][-1], "install")
+
+    def test_shared_dir_remove_clears_every_account(self):
+        self.share_plugins()
+        h = self.homes()
+        for x in h:
+            self.mk(x, "github", self.repo)
+            self.put_plugin(x, True)
+        lines = qs.sync_accounts(self.cfg, remove=True)
+        self.assertEqual([x.split(": ", 1)[1] for x in lines], ["플러그인 지움 · 출처 지움"] * len(h))
+        for x in h:
+            self.assertFalse(qs.enabled(x))
+            self.assertIsNone(qs.declared(x))
+        self.assertIn("disable", [c[1] for c in self.calls if c[0] == h[1]])
+        self.assertEqual([c[1] for c in self.calls if c[0] == h[1]][-2:], ["marketplace add", "marketplace remove"])
+
+    def test_install_reports_not_enabled(self):
+        real = self.fake_run
+
+        def no_enable(cmd, timeout, env=None, cwd=None):
+            rc = real(cmd, timeout, env, cwd)
+            if cmd[2] == "install":
+                self.put_plugin(env["CLAUDE_CONFIG_DIR"], True, enable=False)
+            return rc
+        with mock.patch.object(qs, "run", no_enable):
+            lines = qs.sync_accounts(self.cfg)
+        self.assertTrue(all(x.endswith("실패(not-enabled)") for x in lines))
+
+    def test_notice_counts_disabled_account_as_missing(self):
+        ids = sorted(self.w.homes)
+        for a in ids:
+            self.put_plugin(self.w.homes[a], True, enable=False)
+        qs.write_json(qs.p("accounts.json"), {"seen": []})
+        self.tick()
+        self.assertEqual(len(self.w.notes), len(ids))
+
+    def test_install_and_uninstall_commands_call_sync(self):
+        seen = []
+        with mock.patch.object(qs, "sync_accounts", lambda cfg, remove=False: seen.append(remove) or ["x"]), \
+                mock.patch.object(qs, "run", lambda *a, **k: (0, "", "")), redirect_stdout(io.StringIO()):
+            qs.cmd_uninstall(types.SimpleNamespace(purge=False), self.cfg)
+        self.assertEqual(seen, [True])
+
+    def tick(self):
+        t = qs.Tick(dict(self.cfg), dry=False)
+        t.accts = t.orca.accounts()
+        t.account_notice()
+
+    def test_notice_once_for_new_account_without_plugin(self):
+        ids = sorted(self.w.homes)
+        self.tick()  # no file yet: silent init
+        self.assertEqual(self.w.notes, [])
+        qs.write_json(qs.p("accounts.json"), {"seen": ids[:1]})
+        self.put_plugin(self.w.homes[ids[1]], True)
+        self.tick()
+        self.assertEqual(len(self.w.notes), len(ids) - 2)
+        self.assertNotIn(s8 := ids[1][:8], " ".join(self.w.notes))
+        self.tick()
+        self.assertEqual(len(self.w.notes), len(ids) - 2)
+        self.assertEqual(qs.read_json(qs.p("accounts.json"), {})["seen"], ids)
+        for e in EMAILS.values():
+            self.assertNotIn(e, " ".join(self.w.notes))
+
+    def test_notice_off_when_auto_watch_off(self):
+        qs.write_json(qs.p("accounts.json"), {"seen": []})
+        t = qs.Tick(dict(self.cfg, auto_watch=False), dry=False)
+        t.accts = t.orca.accounts()
+        t.account_notice()
+        self.assertEqual(self.w.notes, [])
+
+    def test_version_matches_manifest(self):
+        with open(os.path.join(ROOT, "plugins/quota-switch/.claude-plugin/plugin.json")) as fh:
+            self.assertEqual(json.load(fh)["version"], qs.VERSION)
+
+
+class TestPluginSource(unittest.TestCase):
+    def test_kinds(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            os.makedirs(tmp + "/plugins")
+            f = tmp + "/plugins/known_marketplaces.json"
+            for src, want in (({"source": "github", "repo": "o/r"}, ("github", "o/r")),
+                              ({"source": "git", "url": "https://h/x.git"}, ("git", "https://h/x.git")),
+                              ({"source": "directory", "path": tmp}, ("directory", os.path.realpath(tmp))),
+                              ({"source": "npm", "package": "x"}, None), ({"source": "github"}, None)):
+                with open(f, "w") as fh:
+                    json.dump({"claude-quota-switch": {"source": src}}, fh)
+                self.assertEqual(qs.plugin_source(tmp), want)
+            os.unlink(f)
+            self.assertIsNone(qs.plugin_source(tmp))
+        finally:
+            shutil.rmtree(tmp)

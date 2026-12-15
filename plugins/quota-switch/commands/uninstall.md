@@ -1,5 +1,5 @@
 ---
-description: 감시기를 내린다. --purge 를 주면 등록 목록·기록·설정까지 지운다.
+description: 모든 Claude 계정에서 이 플러그인을 지우고 감시기를 내린다. --purge 를 주면 등록 목록·기록·설정까지 지운다.
 argument-hint: "[--purge]"
 allowed-tools: Bash(/usr/bin/python3:*)
 ---
