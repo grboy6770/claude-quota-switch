@@ -516,7 +516,7 @@ _TRUST = {}
 def run(cmd, timeout, env=None, cwd=None):
     """-> (rc, stdout, stderr); rc None on timeout. The process group is killed on expiry."""
     try:
-        pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=cwd,
+        pr = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=cwd,
                               start_new_session=True)
     except OSError as e:
         return -1, "", str(e)
@@ -660,6 +660,19 @@ def probe(home, cfg):
             if w.get("utilization") is not None:
                 return {"pct": round(float(w["utilization"]) * 100), "resets": w.get("resetsAt")}
     return None
+
+
+WEEK_S = 604800
+
+
+def same_schedule(a, b):
+    """Plan G5: two weekly reset epochs belong to the same schedule (rollover-safe, 60 s tolerance both ways)."""
+    d = abs(int(a) - int(b)) % WEEK_S
+    return min(d, WEEK_S - d) < 60
+
+
+def hm(epoch):
+    return time.strftime("%m-%d %H:%M", time.localtime(epoch))
 
 
 def usage(acc, accts, cfg, cache):
@@ -1242,6 +1255,7 @@ class Tick:
                     break
                 self.evaluate(e)
         self.aftercare()
+        self.billing_checks()
         sweep_launchers({(x.get("sw") or {}).get("launcher") for x in ents.values() if x.get("state") == "switching"})
         write_json(p("usage-cache.json"), self.cache)
 
@@ -1415,9 +1429,65 @@ class Tick:
             e.update(state="watching", holder={"pid": h["pid"], "start": h["start"]}, last_switch=time.time(),
                      last_note=None)
             e["last_sw"] = {k: sw.get(k) for k in ("source", "target", "pct", "started_at")}
+            pick = ((self.cache.get(sw["target"]) or {}).get("v") or {}).get("resets")
+            e["billing"] = {"source": sw["source"], "target": sw["target"], "holder": h["account"],
+                            "pick_resets": pick, "t": None, "s": None, "tries": 0}
             e.pop("sw", None)
         self.save()
         return "done"
+
+    # ---- billing check (plan billing-check G1-G6): which login the new claude sends requests with
+    def billing_checks(self):
+        ents = self.reg["entries"]
+        if any(x.get("state") == "switching" for x in ents.values()):
+            return
+        if self.cfg["tick_budget_s"] - (time.time() - self.t0) < TIMEOUT["probe"] + 5:
+            return
+        e = next((x for x in ents.values() if x.get("state") == "watching" and x.get("billing")), None)
+        if not e:
+            return
+        b = e["billing"]
+        homes = {a["id"]: a["home"] for a in self.accts.get("accounts", [])}
+        if b["holder"] != b["target"]:
+            return self.billing_done(e, "holder-not-target")
+        if b["target"] not in homes or b["source"] not in homes:
+            return self.billing_done(e, "unknown")
+        side = "t" if b["t"] is None else "s"
+        r = probe(homes[b["target"] if side == "t" else b["source"]], self.cfg)
+        if r is None or r.get("resets") is None:
+            b["tries"] += 1
+            if b["tries"] >= 3:
+                return self.billing_done(e, "unknown")
+        else:
+            b[side] = {"pct": r["pct"], "resets": int(r["resets"])}
+        self.save()
+        if b["t"] and b["s"]:
+            same = same_schedule(b["t"]["resets"], b["s"]["resets"])
+            self.billing_done(e, "same-reset" if same else "distinct-login")
+
+    def billing_done(self, e, result):
+        b = e.pop("billing")
+        t, s_ = b.get("t") or {}, b.get("s") or {}
+        changed = None
+        if b.get("pick_resets") is not None and t.get("resets") is not None:
+            changed = 0 if same_schedule(int(b["pick_resets"]), t["resets"]) else 1
+        log("billing-check", sid=s8(e["sid"]), holder=s8(b["holder"]), source=s8(b["source"]), target=s8(b["target"]),
+            result=result, target_pct=t.get("pct"), target_resets=t.get("resets"), source_pct=s_.get("pct"),
+            source_resets=s_.get("resets"), target_resets_changed=changed)
+        sid, tg, sr = s8(e["sid"]), s8(b["target"]), s8(b["source"])
+        if result == "distinct-login":
+            text = (f"세션 {sid} 확인: 새 claude 는 이전 계정 {sr} 과 다른 계정 로그인으로 요청함 "
+                    f"(새 계정 {tg} 초기화 {hm(t['resets'])} · 이전 계정 초기화 {hm(s_['resets'])})")
+        elif result == "same-reset":
+            text = f"세션 {sid} 확인 필요: 새 계정 {tg} 과 이전 계정 {sr} 의 초기화 시각이 같아 구분 못 함"
+        elif result == "holder-not-target":
+            text = f"세션 {sid} 확인 필요: 새 claude 가 옮겨 간 계정 폴더로 실행되지 않음"
+        else:
+            text = f"세션 {sid} 확인 필요: 사용량 응답을 읽지 못함"
+        if changed == 1 and result == "distinct-login":
+            text += " · 고를 때와 초기화 시각이 달라 확인 필요"
+        notify(text)
+        self.save()
 
     def phase(self, e, ph, **extra):
         e["sw"].update(phase=ph, phase_at=time.time(), **extra)

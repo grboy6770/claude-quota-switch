@@ -58,6 +58,12 @@ class World:
             os.makedirs(os.path.join(h, "sessions"), exist_ok=True)
         self.active = SRC
         self.pct = {SRC: 95, TGT: 30, THIRD: 50}
+        R = 1_800_100_000
+        self.resets = {SRC: R, TGT: R + 3 * 86400, THIRD: R + 5 * 86400}   # weekly schedules per account
+        self.probe_fail = set()    # accounts whose probe returns None
+        self.probe_calls = []      # accounts probed (billing check)
+        self.probe_cost = 0        # fake seconds one probe takes
+        self.clock = None
         self.procs = {}            # pid -> dict(start, account, status, status_at, parent_ok, sid, former, ep, tab)
         self.owner = {SID: SRC, OTHER_SID: SRC}   # account a session id belongs to
         self.dialogs = {}          # pid -> {"kind": "d1"|"d2", "cur": idx}
@@ -160,6 +166,15 @@ class World:
     def usage(self, acc, accts, cfg, cache):
         v = self.pct.get(acc)
         return None if v is None else {"pct": v, "resets": 123}
+
+    def probe(self, home, cfg):
+        acc = next(a for a, h in self.homes.items() if h == home)
+        self.probe_calls.append(acc)
+        if self.clock is not None:
+            self.clock.now += self.probe_cost
+        if acc in self.probe_fail:
+            return None
+        return {"pct": self.pct[acc], "resets": self.resets[acc]}
 
     def transcript_token(self, sid, token, accts):
         return "present" if token in self.tokens else "absent"
@@ -317,6 +332,7 @@ class Base(unittest.TestCase):
         qs.STATE["home"] = os.path.join(self.tmp, "state")
         qs.ensure_state()
         self.w = World(self.tmp, self.kind)
+        self.w.clock = self.clock
         real_kill = os.kill
 
         def kill(pid, sig):
@@ -325,7 +341,8 @@ class Base(unittest.TestCase):
             return real_kill(pid, sig)
         for name, val in (("live_sessions", self.w.live_sessions), ("parent_ok", self.w.parent_ok),
                           ("prove_tab", self.w.prove_tab), ("same_identity", self.w.same_identity),
-                          ("usage", self.w.usage), ("transcript_token", self.w.transcript_token),
+                          ("usage", self.w.usage), ("probe", self.w.probe),
+                          ("transcript_token", self.w.transcript_token),
                           ("last_user_request", self.w.last_user_request), ("notify", self.w.notify),
                           ("procargs", self.w.procargs), ("ppid_of", lambda pid: SHELL_PID),
                           ("tty_foreground", lambda tty: [SHELL_PID] if self.w.shell_fg else [SHELL_PID, 4242]),
@@ -1391,3 +1408,153 @@ class TestMergeDeferred(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------------------------ billing check (plan billing-check)
+class TestBillingCheck(Base):
+    FIELDS = {"ts", "event", "sid", "holder", "source", "target", "result", "target_pct", "target_resets",
+              "source_pct", "source_resets", "target_resets_changed"}
+
+    def billing_lines(self):
+        with open(qs.p("log.ndjson"), encoding="utf-8") as fh:
+            return [json.loads(x) for x in fh if '"billing-check"' in x]
+
+    def run_until_done(self, n=6):
+        for _ in range(n):
+            self.clock.now += 60
+            self.tick()
+            if self.billing_lines():
+                break
+        return self.billing_lines()
+
+    def assert_private(self):
+        text = self.log_text() + "\n".join(self.w.notes)
+        for bad in list(EMAILS.values()) + [REQ_SENTINEL, "SENTINEL-HOOK-TOKEN", "SENTINEL-NOT-COPIED"]:
+            self.assertNotIn(bad, text)
+        for line in self.billing_lines():
+            self.assertEqual(set(line), self.FIELDS)
+
+    def test_distinct_login_after_chat_switch(self):
+        self.register()
+        self.tick()
+        lines = self.run_until_done()
+        self.assertEqual(len(lines), 1)
+        b = lines[0]
+        self.assertEqual(b["result"], "distinct-login")
+        self.assertEqual((b["holder"], b["target"], b["source"]), (TGT[:8], TGT[:8], SRC[:8]))
+        self.assertEqual(b["target_resets"], self.w.resets[TGT])
+        self.assertEqual(self.w.probe_calls, [TGT, SRC])           # one probe per tick, target first
+        self.assertTrue(any("다른 계정 로그인으로 요청함" in n for n in self.w.notes))
+        self.assertNotIn("billing", self.reg()["entries"][SID])
+        before = len(self.w.probe_calls)
+        self.clock.now += 60
+        self.tick()
+        self.assertEqual(len(self.w.probe_calls), before)            # not repeated
+        self.assert_private()
+
+    def test_same_schedule_even_if_utilization_moves(self):
+        """Same login read across a weekly rollover (R vs R + 7 d) is never called a different login."""
+        self.w.resets[TGT] = self.w.resets[SRC] + 7 * 86400
+        self.register()
+        self.tick()
+        b = self.run_until_done()[0]
+        self.assertEqual(b["result"], "same-reset")
+        self.assertTrue(any("확인 필요" in n for n in self.w.notes))
+        self.assert_private()
+
+    def test_schedule_tolerance_wraps_the_week(self):
+        R = self.w.resets[SRC]
+        self.assertTrue(qs.same_schedule(R, R + 604800 - 30))
+        self.assertTrue(qs.same_schedule(R, R + 30))
+        self.assertFalse(qs.same_schedule(R, R + 3 * 86400))
+
+    def test_probe_failures_end_unknown_without_touching_the_switch(self):
+        self.register()
+        self.w.probe_fail = {TGT}
+        self.tick()
+        b = self.run_until_done()[0]
+        self.assertEqual(b["result"], "unknown")
+        self.assertEqual(self.w.probe_calls.count(TGT), 3)
+        e = self.reg()["entries"][SID]
+        self.assertEqual(e["state"], "watching")
+        self.assertEqual(e["holder"]["pid"], NEW_PID)
+        self.assertTrue(any("응답을 읽지 못함" in n for n in self.w.notes))
+        self.assert_private()
+
+    def test_one_probe_per_tick_and_budget_guard(self):
+        self.register()
+        self.w.probe_cost = 61
+        self.tick()
+        self.assertLessEqual(len(self.w.probe_calls), 1)
+        n = len(self.w.probe_calls)
+        cfg = qs.load_config()
+        t = qs.Tick(cfg)
+        t.t0 -= cfg["tick_budget_s"] - 60          # less than probe timeout + 5 s left
+        t.run()
+        self.assertEqual(len(self.w.probe_calls), n)
+
+    def test_switching_entry_blocks_the_check(self):
+        self.register()
+        self.tick()
+        reg = self.reg()
+        reg["entries"]["x" * 8] = {"sid": "x" * 8, "state": "switching", "kind": "chat", "sw": {"phase": "done"}}
+        cfg = qs.load_config()
+        t = qs.Tick(cfg)
+        t.reg = reg
+        n = len(self.w.probe_calls)
+        t.billing_checks()
+        self.assertEqual(len(self.w.probe_calls), n)
+
+    def test_holder_not_target_probes_nothing(self):
+        self.register()
+        self.tick()
+        reg = self.reg()
+        if "billing" in reg["entries"][SID]:
+            reg["entries"][SID]["billing"].update(holder=THIRD, t=None, s=None)
+        else:
+            reg["entries"][SID]["billing"] = {"source": SRC, "target": TGT, "holder": THIRD, "pick_resets": None,
+                                              "t": None, "s": None, "tries": 0}
+        qs.write_json(qs.p("registry.json"), reg)
+        n = len(self.w.probe_calls)
+        b = self.run_until_done()[-1]
+        self.assertEqual(b["result"], "holder-not-target")
+        self.assertEqual(len(self.w.probe_calls), n)
+        self.assert_private()
+
+
+class TestBillingCheckTerminal(Base):
+    kind = "terminal"
+
+    billing_lines = TestBillingCheck.billing_lines
+    run_until_done = TestBillingCheck.run_until_done
+    assert_private = TestBillingCheck.assert_private
+    FIELDS = TestBillingCheck.FIELDS
+
+    def test_distinct_login_after_terminal_switch(self):
+        self.register(auto_consent_copy=True)
+        for _ in range(8):
+            self.clock.now += 60
+            self.tick()
+            if self.billing_lines():
+                break
+        lines = self.run_until_done()
+        self.assertEqual(lines[0]["result"], "distinct-login")
+        self.assert_private()
+
+
+class TestRunStdin(unittest.TestCase):
+    def test_child_never_reads_parent_stdin(self):
+        """12-15 live: a probe started from a heredoc read the rest of the script as its prompt."""
+        r, w = os.pipe()
+        os.write(w, b"LEAKED-PROMPT")
+        os.close(w)
+        saved = os.dup(0)
+        try:
+            os.dup2(r, 0)
+            rc, out, _ = qs.run(["/bin/cat"], 5)
+        finally:
+            os.dup2(saved, 0)
+            os.close(saved)
+            os.close(r)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "")
