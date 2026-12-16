@@ -2166,6 +2166,22 @@ def resolve_order(order, ids):
     return want + [i for i in ids if i not in want]
 
 
+def order_lines(order, ids):
+    """status 용: 실제 적용되는 전환 순서와 무시된 order 값."""
+    lines = ["전환 순서(지금 계정 다음부터 돌아감): " + " → ".join(s8(i) for i in resolve_order(order, ids))
+             + ("" if order else " · order 비어 있어 Orca 목록 순서")]
+    seen, bad = [], []
+    for x in order or []:  # resolve_order 와 같은 규칙으로 무시된 값을 모은다
+        m = [i for i in ids if isinstance(x, str) and x and i.startswith(x)]
+        if len(m) == 1 and m[0] not in seen:
+            seen.append(m[0])
+        else:
+            bad.append(x)
+    if bad:
+        lines.append("  무시한 order 값: " + ", ".join(repr(x) for x in bad) + " · 맞는 계정이 없음 · 여러 계정에 맞음 · 중복 중 하나")
+    return lines
+
+
 def optout_ids():
     d = read_json(p("optout.json"), {})
     return set(d.get("ids") or []) if isinstance(d, dict) else set()
@@ -2298,6 +2314,8 @@ def cmd_status(args, cfg):
     else:
         for x in a["accounts"]:
             print(f"  계정 {s8(x['id'])}{' (활성)' if x['id'] == a['active'] else ''}")
+        for ln in order_lines(cfg.get("order"), [x["id"] for x in a["accounts"]]):
+            print(ln)
     print(f"등록 세션 {len(reg)}개" + (f" · 반영 대기 요청 {len(pending)}개" if pending else ""))
     for sid, e in reg.items():
         sw = e.get("sw") or {}

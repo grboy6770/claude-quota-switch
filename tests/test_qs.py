@@ -2126,6 +2126,18 @@ class TestResolveOrder(unittest.TestCase):
         self.assertEqual(qs.resolve_order(None, ids), ids)
 
 
+class TestOrderLines(unittest.TestCase):
+    def test_shows_applied_order_and_ignored_values(self):
+        ids = ["abc11111-x", "abc22222-y", "xyz33333-z"]
+        lines = qs.order_lines(["xyz33333", "abc", "nope", "xyz3"], ids)
+        self.assertEqual(lines[0], "전환 순서(지금 계정 다음부터 돌아감): xyz33333 → abc11111 → abc22222")
+        self.assertEqual(lines[1], "  무시한 order 값: 'abc', 'nope', 'xyz3' · 맞는 계정이 없음 · 여러 계정에 맞음 · 중복 중 하나")
+
+    def test_empty_order_says_orca_list(self):
+        self.assertEqual(qs.order_lines([], ["abc11111-x"]),
+                         ["전환 순서(지금 계정 다음부터 돌아감): abc11111 · order 비어 있어 Orca 목록 순서"])
+
+
 class TestPluginSource(unittest.TestCase):
     def test_kinds(self):
         tmp = tempfile.mkdtemp()
