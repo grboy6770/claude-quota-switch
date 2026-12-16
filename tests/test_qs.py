@@ -602,6 +602,18 @@ class TestChat(Base):
         self.tick()
         self.assertEqual(self.w.active, THIRD)
 
+    def test_order_accepts_8char_prefix(self):
+        self.register()
+        qs.write_json(qs.p("config.json"), {"order": [TGT[:8], SRC[:8], THIRD[:8]]})
+        self.tick()
+        self.assertEqual(self.w.active, THIRD)
+
+    def test_order_ignores_ambiguous_or_unknown(self):
+        self.register()
+        qs.write_json(qs.p("config.json"), {"order": ["", "zzzzzzzz", 7, SRC[:8], THIRD[:8]]})
+        self.tick()
+        self.assertEqual(self.w.active, THIRD)
+
     def test_dry_run(self):
         self.register()
         self.tick(dry=True)
@@ -2104,6 +2116,14 @@ class TestAccountSync(Base):
     def test_version_matches_manifest(self):
         with open(os.path.join(ROOT, "plugins/quota-switch/.claude-plugin/plugin.json")) as fh:
             self.assertEqual(json.load(fh)["version"], qs.VERSION)
+
+
+class TestResolveOrder(unittest.TestCase):
+    def test_prefix_ambiguous_unknown_and_duplicates(self):
+        ids = ["abc11111-x", "abc22222-y", "xyz33333-z"]
+        self.assertEqual(qs.resolve_order(["abc", "xyz3", "nope", "", 7, "xyz33333-z"], ids),
+                         ["xyz33333-z", "abc11111-x", "abc22222-y"])
+        self.assertEqual(qs.resolve_order(None, ids), ids)
 
 
 class TestPluginSource(unittest.TestCase):

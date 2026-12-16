@@ -1411,7 +1411,7 @@ class Tick:
 
     def pick_target(self, source):
         ids = [a["id"] for a in self.accts["accounts"]]
-        order = [x for x in self.cfg.get("order") or [] if x in ids] + [x for x in ids if x not in (self.cfg.get("order") or [])]
+        order = resolve_order(self.cfg.get("order"), ids)
         if source in order:  # 순환: 지금 계정 다음부터 본다
             i = order.index(source)
             order = order[i + 1:] + order[:i]
@@ -2154,6 +2154,16 @@ def terminal_binding(cfg, cpid, shell_pid, spa):
         raise Fatal("Orca 터미널 정보(탭 ID · 쓰기 가능 · 연결 상태)가 이 셸과 맞지 않아서 등록하지 않아.")
     return {"handle": handle, "ptyId": info["ptyId"], "incarnationId": info["incarnationId"], "tabId": tab,
             "shell_pid": shell_pid, "shell_start": kinfo(shell_pid), "shell_name": shell}
+
+
+def resolve_order(order, ids):
+    """config order(전체 id 나 앞부분 · 예: 8자리)를 전체 id 순서로. 한 계정에만 맞는 값만 쓰고 나머지 계정은 뒤에 붙인다."""
+    want = []
+    for x in order or []:
+        m = [i for i in ids if isinstance(x, str) and x and i.startswith(x)]
+        if len(m) == 1 and m[0] not in want:
+            want.append(m[0])
+    return want + [i for i in ids if i not in want]
 
 
 def optout_ids():
