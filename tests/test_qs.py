@@ -1064,9 +1064,12 @@ class TestAftercare(Base):
         out = io.StringIO()
         with mock.patch("sys.stdout", out):
             qs.cmd_status(None, qs.load_config())
-        outputs = self.log_text() + "\n".join(self.w.notes) + out.getvalue()
+        outputs = self.log_text() + "\n".join(self.w.notes)
         for s in [REQ_SENTINEL] + list(EMAILS.values()):
-            self.assertNotIn(s, outputs)
+            self.assertNotIn(s, outputs)           # log · notifications: never (ADR-11)
+        self.assertNotIn(REQ_SENTINEL, out.getvalue())
+        for s in EMAILS.values():
+            self.assertIn(s, out.getvalue())       # status only: account email shown (owner 12-16)
 
 
 class TestDialogStateHistory(unittest.TestCase):
@@ -2132,6 +2135,11 @@ class TestOrderLines(unittest.TestCase):
         lines = qs.order_lines(["xyz33333", "abc", "nope", "xyz3"], ids)
         self.assertEqual(lines[0], "전환 순서(지금 계정 다음부터 돌아감): xyz33333 → abc11111 → abc22222")
         self.assertEqual(lines[1], "  무시한 order 값: 'abc', 'nope', 'xyz3' · 맞는 계정이 없음 · 여러 계정에 맞음 · 중복 중 하나")
+
+    def test_names_shown_next_to_prefix(self):
+        ids = ["abc11111-x", "xyz33333-z"]
+        self.assertEqual(qs.order_lines(["xyz33333"], ids, {"xyz33333-z": "z@example.invalid", "abc11111-x": ""})[0],
+                         "전환 순서(지금 계정 다음부터 돌아감): xyz33333(z@example.invalid) → abc11111")
 
     def test_empty_order_says_orca_list(self):
         self.assertEqual(qs.order_lines([], ["abc11111-x"]),

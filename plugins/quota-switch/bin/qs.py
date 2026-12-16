@@ -581,7 +581,7 @@ class Orca:
             return None
         r = d.get("result") or {}
         c = r.get("claude") or {}
-        # email stays in memory only (dialog text match, plan D6); never logged, notified or printed (ADR-11)
+        # email: dialog text match (plan D6) + status display only (owner 12-16); never logged or notified (ADR-11)
         accts = [{"id": a["id"], "home": a["home"], "email": a.get("email") or ""}
                  for a in c.get("accounts", []) if a.get("id") and a.get("home")]
         return {"accounts": accts, "active": c.get("activeAccountId"),
@@ -2166,9 +2166,11 @@ def resolve_order(order, ids):
     return want + [i for i in ids if i not in want]
 
 
-def order_lines(order, ids):
-    """status 용: 실제 적용되는 전환 순서와 무시된 order 값."""
-    lines = ["전환 순서(지금 계정 다음부터 돌아감): " + " → ".join(s8(i) for i in resolve_order(order, ids))
+def order_lines(order, ids, names=None):
+    """status 용: 실제 적용되는 전환 순서와 무시된 order 값. names = {id: 메일} (status 출력 전용)."""
+    names = names or {}
+    lines = ["전환 순서(지금 계정 다음부터 돌아감): "
+             + " → ".join(s8(i) + (f"({names[i]})" if names.get(i) else "") for i in resolve_order(order, ids))
              + ("" if order else " · order 비어 있어 Orca 목록 순서")]
     seen, bad = [], []
     for x in order or []:  # resolve_order 와 같은 규칙으로 무시된 값을 모은다
@@ -2312,9 +2314,11 @@ def cmd_status(args, cfg):
     if a is None:
         print("Orca 계정 목록: 읽기 실패")
     else:
+        names = {x["id"]: x.get("email") or "" for x in a["accounts"]}  # status 출력에만 메일 표시(오너 결정 12-16)
         for x in a["accounts"]:
-            print(f"  계정 {s8(x['id'])}{' (활성)' if x['id'] == a['active'] else ''}")
-        for ln in order_lines(cfg.get("order"), [x["id"] for x in a["accounts"]]):
+            mail = f" ({names[x['id']]})" if names[x["id"]] else ""
+            print(f"  계정 {s8(x['id'])}{mail}{' (활성)' if x['id'] == a['active'] else ''}")
+        for ln in order_lines(cfg.get("order"), [x["id"] for x in a["accounts"]], names):
             print(ln)
     print(f"등록 세션 {len(reg)}개" + (f" · 반영 대기 요청 {len(pending)}개" if pending else ""))
     for sid, e in reg.items():
