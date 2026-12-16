@@ -1412,6 +1412,9 @@ class Tick:
     def pick_target(self, source):
         ids = [a["id"] for a in self.accts["accounts"]]
         order = [x for x in self.cfg.get("order") or [] if x in ids] + [x for x in ids if x not in (self.cfg.get("order") or [])]
+        if source in order:  # 순환: 지금 계정 다음부터 본다
+            i = order.index(source)
+            order = order[i + 1:] + order[:i]
         for acc in order:
             if acc == source:
                 continue

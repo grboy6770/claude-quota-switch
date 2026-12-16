@@ -596,6 +596,12 @@ class TestChat(Base):
         self.tick()
         self.assertEqual(self.w.active, THIRD)
 
+    def test_order_is_cyclic_from_source(self):
+        self.register()
+        qs.write_json(qs.p("config.json"), {"order": [TGT, SRC, THIRD]})
+        self.tick()
+        self.assertEqual(self.w.active, THIRD)
+
     def test_dry_run(self):
         self.register()
         self.tick(dry=True)
